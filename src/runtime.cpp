@@ -625,9 +625,9 @@ class CameraWorker {
                     bool accepted = true;
                     if (config_.onvif_state_ttl > 0 ||
                         runtime_detail::onvif_topic_holds_motion_state(event.topic)) {
-                        accepted = onvif_states_.update(event.key, event.active,
-                                                        std::chrono::steady_clock::now(),
-                                                        config_.onvif_state_ttl > 0);
+                        accepted = onvif_states_.update(
+                            event.key, event.active, std::chrono::steady_clock::now(),
+                            config_.onvif_state_ttl > 0, event.detection_tags);
                     }
                     if (event.active && accepted) {
                         if (const auto event_time = parse_onvif_utc_time(event.utc_time);
@@ -635,8 +635,9 @@ class CameraWorker {
                                            *event_time < *onvif_pending_trigger_time_)) {
                             onvif_pending_trigger_time_ = *event_time;
                         }
-                        // Publish the generation only after its timestamp is visible.
-                        onvif_trigger_generation_.fetch_add(1);
+                        onvif_pending_trigger_ = true;
+                        onvif_pending_tags_.insert(event.detection_tags.begin(),
+                                                   event.detection_tags.end());
                     }
                     onvif_motion_.store(onvif_states_.active());
                 }
@@ -647,7 +648,7 @@ class CameraWorker {
                     {
                         std::lock_guard<std::mutex> lock(onvif_state_mutex_);
                         onvif_states_.clear();
-                        onvif_pending_trigger_time_.reset();
+                        // A received edge still belongs to the next decoded frame.
                         onvif_motion_.store(false);
                     }
                 }
@@ -755,13 +756,14 @@ class CameraWorker {
     }
 
     void event_action(const std::string& kind, const ExpansionContext& values,
-                      std::chrono::system_clock::time_point when) {
+                      std::chrono::system_clock::time_point when,
+                      const std::set<std::string>& tags = {}) {
         if (!config_.event_processing)
             return;
         try {
             if (kind == "event-start")
                 event_key_ = new_event_key();
-            queue_event_action(spool_, kind, event_key_, values, when);
+            queue_event_action(spool_, kind, event_key_, values, when, tags);
         } catch (const std::exception& error) {
             Logger::instance().write(LogLevel::error, "camera ", config_.camera_id,
                                      ": cannot queue ", kind, ": ", error.what());
@@ -834,7 +836,7 @@ class CameraWorker {
         }
         if (picture_values)
             event_action("event-picture", *picture_values, picture_when);
-        event_action("event-end", values, end_when);
+        event_action("event-end", values, end_when, event_tags_);
         event_key_.clear();
         values.filename.clear();
         values.file_type.clear();
@@ -912,9 +914,7 @@ class CameraWorker {
         std::uint64_t input_bytes = 0;
         std::chrono::steady_clock::time_point last_http_publish{};
         bool record_live = false;
-        std::uint64_t seen_onvif_trigger = 0;
         std::uint64_t seen_onvif_timeout = 0;
-        int onvif_trigger_frames = 0;
         std::optional<std::chrono::system_clock::time_point> pending_onvif_event_time;
         std::optional<OnvifStream> onvif_stream;
         std::optional<OnvifClient> onvif_client;
@@ -1252,23 +1252,20 @@ class CameraWorker {
                 const std::uint64_t onvif_timeout_generation = onvif_timeout_generation_.load();
                 const bool onvif_timed_out = onvif_timeout_generation != seen_onvif_timeout;
                 seen_onvif_timeout = onvif_timeout_generation;
-                const std::uint64_t onvif_generation = onvif_trigger_generation_.load();
-                bool onvif_edge = false;
-                if (onvif_generation != seen_onvif_trigger) {
-                    seen_onvif_trigger = onvif_generation;
-                    onvif_trigger_frames = 1;
-                    onvif_edge = true;
-                    std::optional<std::chrono::system_clock::time_point> trigger_time;
-                    {
-                        std::lock_guard<std::mutex> lock(onvif_state_mutex_);
-                        trigger_time = onvif_pending_trigger_time_;
-                        onvif_pending_trigger_time_.reset();
-                    }
-                    if (!events.active()) {
-                        pending_onvif_event_time = trigger_time;
-                    }
+                bool onvif_edge = false, onvif_triggered = false;
+                std::set<std::string> frame_tags;
+                if (config_.events) {
+                    std::lock_guard<std::mutex> lock(onvif_state_mutex_);
+                    onvif_edge = std::exchange(onvif_pending_trigger_, false);
+                    onvif_triggered = onvif_edge || onvif_states_.active();
+                    frame_tags.swap(onvif_pending_tags_);
+                    if (onvif_edge && !events.active())
+                        pending_onvif_event_time = onvif_pending_trigger_time_;
+                    onvif_pending_trigger_time_.reset();
+                    // A held ONVIF state can start the next movie after a duration split.
+                    if (!events.active())
+                        onvif_states_.collect_tags(frame_tags);
                 }
-                const bool onvif_triggered = onvif_motion_.load() || onvif_trigger_frames > 0;
                 const bool local_motion = config_.motion_detection && warmed && detection.motion;
                 const bool qualifying_motion = local_motion || (config_.events && onvif_triggered);
                 EventDecision decision;
@@ -1278,8 +1275,17 @@ class CameraWorker {
                     decision = events.update(qualifying_motion, std::chrono::steady_clock::now(),
                                              config_.events && onvif_edge);
                 }
-                if (onvif_trigger_frames > 0) {
-                    --onvif_trigger_frames;
+                if (decision.event_started)
+                    event_tags_.clear();
+                if (config_.event_processing && (events.active() || decision.event_ended)) {
+                    if (local_motion && !event_tags_.contains("movement"))
+                        frame_tags.insert("movement");
+                    const auto previous = event_tags_.size();
+                    event_tags_.merge(frame_tags);
+                    if (!decision.event_started && !decision.event_ended &&
+                        event_tags_.size() != previous)
+                        event_action("event-tags", context(detection, frame, decision.event_number),
+                                     frame.captured_at, event_tags_);
                 }
                 const bool record_frame =
                     decision.record_frame || (config_.movie_all_frames && events.active());
@@ -1322,7 +1328,7 @@ class CameraWorker {
                     const auto event_when = pending_onvif_event_time.value_or(frame.captured_at);
                     pending_onvif_event_time.reset();
                     auto values = context(detection, frame, decision.event_number);
-                    event_action("event-start", values, event_when);
+                    event_action("event-start", values, event_when, event_tags_);
                     hook(config_.on_event_start, values, event_when, "event-start",
                          HookPriority::critical);
                     if (config_.movie_output) {
@@ -1576,7 +1582,9 @@ class CameraWorker {
     std::thread thread_;
     std::thread onvif_thread_;
     std::atomic<bool> onvif_motion_{false};
-    std::atomic<std::uint64_t> onvif_trigger_generation_{0};
+    bool onvif_pending_trigger_ = false;
+    std::set<std::string> onvif_pending_tags_;
+    std::set<std::string> event_tags_;
     std::atomic<std::uint64_t> onvif_timeout_generation_{0};
     std::mutex onvif_state_mutex_;
     runtime_detail::OnvifStateTracker onvif_states_;

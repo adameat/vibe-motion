@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,7 @@ struct OnvifEvent {
     bool motion_topic = false;
     bool has_state = false;
     bool active = false;
+    std::set<std::string> detection_tags;
     std::string utc_time;
     std::string property_operation;
     std::map<std::string, std::string> source;

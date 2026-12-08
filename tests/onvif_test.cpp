@@ -289,14 +289,17 @@ int main() {
     assert(events.size() == 4);
     assert(events.at(0).active);
     assert(events.at(0).motion_topic);
+    assert(events.at(0).detection_tags == std::set<std::string>{"movement"});
     assert(events.at(0).has_state);
     assert(!events.at(1).active);
+    assert(events.at(1).detection_tags.empty());
     assert(events.at(0).source.at("VideoSourceConfigurationToken") == "source-1");
     assert(events.at(0).data.at("IsMotion") == "true");
     assert(events.at(0).key.find("source-1") != std::string::npos);
     assert(events.at(0).utc_time == "2026-07-16T00:00:00Z");
     assert(events.at(0).property_operation == "Changed");
     assert(!events.at(2).active);
+    assert(events.at(2).detection_tags.empty());
     assert(events.at(2).property_operation == "Deleted");
     assert(events.at(2).motion_topic);
     assert(events.at(2).has_state);

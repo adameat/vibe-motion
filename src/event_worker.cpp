@@ -163,6 +163,9 @@ void ingest(Database& db, const CameraConfig& config, const Path& record, const 
     int changed{}, noise{};
     if (!(in >> kind >> std::quoted(key) >> timestamp >> changed >> noise >> std::quoted(file)))
         throw std::runtime_error("unreadable event record " + record.filename().string());
+    // Older spool records end after the quoted filename.
+    std::string detection_tags;
+    std::getline(in >> std::ws, detection_tags);
     const auto camera = std::to_string(config.camera_id), when = std::to_string(timestamp);
     Path path;
     if (!file.empty())
@@ -208,9 +211,11 @@ void ingest(Database& db, const CameraConfig& config, const Path& record, const 
         if (kind == "event-start") {
             if (id.empty()) {
                 db.query("INSERT INTO "
-                         "events(cam_id,cam_event_id,event_type,start_time,owner,changed,noise) "
-                         "VALUES(?,?,'motion',from_unixtime(?),?,?,?)",
-                         {camera, key, when, host, std::to_string(changed), std::to_string(noise)});
+                         "events(cam_id,cam_event_id,event_type,start_time,owner,changed,noise,"
+                         "detection_tags) "
+                         "VALUES(?,?,'motion',from_unixtime(?),?,?,?,NULLIF(?,''))",
+                         {camera, key, when, host, std::to_string(changed), std::to_string(noise),
+                          detection_tags});
                 id = db.one("SELECT LAST_INSERT_ID() id").at("id");
             }
             db.query("UPDATE cams SET last_cam_event_id=?,last_event_id=? WHERE id=?",
@@ -218,6 +223,15 @@ void ingest(Database& db, const CameraConfig& config, const Path& record, const 
         } else {
             if (id.empty())
                 throw std::runtime_error("missing event for " + kind);
+            if (kind == "event-tags") {
+                // Records are ordered per camera and carry the complete set so a replay is
+                // harmless.
+                db.query("UPDATE events SET detection_tags=?,chat_time=NULL WHERE id=? AND "
+                         "COALESCE(detection_tags,'')<>?",
+                         {detection_tags, id, detection_tags});
+                db.query("COMMIT");
+                return;
+            }
             if (kind == "event-end") {
                 if (!db.one("SELECT 1 FROM events WHERE id=? AND end_time=from_unixtime(?)",
                             {id, when})
@@ -225,8 +239,9 @@ void ingest(Database& db, const CameraConfig& config, const Path& record, const 
                     db.query("COMMIT");
                     return;
                 }
-                db.query("UPDATE events SET end_time=from_unixtime(?), chat_time=NULL WHERE id=?",
-                         {when, id});
+                db.query("UPDATE events SET end_time=from_unixtime(?), chat_time=NULL, "
+                         "detection_tags=COALESCE(NULLIF(?,''),detection_tags) WHERE id=?",
+                         {when, detection_tags, id});
             } else if (kind == "event-picture") {
                 if (!db.one("SELECT 1 FROM files WHERE event_id=? AND path=? AND "
                             "type='motion.picture'",

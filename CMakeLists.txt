@@ -132,6 +132,7 @@ target_link_libraries(vibe-motion PRIVATE vibe_motion_core)
 target_compile_options(vibe-motion PRIVATE ${VIBE_CLANG_WARNINGS})
 
 install(TARGETS vibe-motion RUNTIME DESTINATION bin)
+install(FILES packaging/sql/event-detection-tags.sql DESTINATION share/vibe-motion/sql)
 install(FILES packaging/vibe-motion.service DESTINATION lib/systemd/system)
 install(PROGRAMS packaging/vibe-motion-graphite-exporter.py
   DESTINATION libexec RENAME vibe-motion-graphite-exporter)

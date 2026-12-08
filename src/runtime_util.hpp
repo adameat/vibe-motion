@@ -9,6 +9,7 @@
 #include <ctime>
 #include <filesystem>
 #include <pthread.h>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -102,17 +103,20 @@ class OnvifStateTracker {
   public:
     // Return false for a suppressed legacy assertion, including its edge trigger.
     bool update(std::string key, bool active, std::chrono::steady_clock::time_point now,
-                bool renewable = false) {
+                bool renewable = false, const std::set<std::string>& tags = {}) {
         if (active) {
             if (renewable) {
                 expired_.erase(key);
-                active_since_.insert_or_assign(std::move(key), State{now, true});
+                active_since_.insert_or_assign(std::move(key), State{now, true, tags});
             } else {
                 if (expired_.contains(key)) {
                     return false;
                 }
                 // Preserve the legacy hard lifetime even when true notifications repeat.
-                active_since_.try_emplace(std::move(key), State{now, false});
+                auto [item, inserted] =
+                    active_since_.try_emplace(std::move(key), State{now, false, tags});
+                if (!inserted)
+                    item->second.tags = tags;
             }
         } else {
             active_since_.erase(key);
@@ -137,6 +141,11 @@ class OnvifStateTracker {
         return expired;
     }
 
+    void collect_tags(std::set<std::string>& tags) const {
+        for (const auto& entry : active_since_)
+            tags.insert(entry.second.tags.begin(), entry.second.tags.end());
+    }
+
     bool active() const noexcept {
         return !active_since_.empty();
     }
@@ -150,6 +159,7 @@ class OnvifStateTracker {
     struct State {
         std::chrono::steady_clock::time_point asserted_at;
         bool renewable = false;
+        std::set<std::string> tags;
     };
     std::unordered_map<std::string, State> active_since_;
     std::unordered_set<std::string> expired_;

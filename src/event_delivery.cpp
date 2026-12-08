@@ -124,7 +124,13 @@ std::string caption(const Row& event, const CameraConfig& camera, const Row& set
     std::ostringstream out;
     if (live)
         out << "🔴 *LIVE*\n";
-    out << "#cam" << camera.camera_id << '\n';
+    out << "#cam" << camera.camera_id;
+    std::istringstream fields(event.at("detection_tags"));
+    for (std::string tag; fields >> tag;) {
+        if (tag != "movement")
+            out << " #" << tag;
+    }
+    out << '\n';
     if (day != floor<days>(today))
         out << year_month_day{day} << ' ';
     out << hh_mm_ss{local - day} << " / " << elapsed / 60 << ':' << std::setfill('0')
@@ -227,9 +233,10 @@ bool deliver(Database& db, const CameraConfig& camera, const Path& root, int lim
     }
     const auto acknowledge = [&] {
         db.query("UPDATE events SET chat_time=? WHERE id=? AND COALESCE(files_time,'')=? AND "
-                 "COALESCE(media_time,'')=? AND COALESCE(end_time,'')=?",
+                 "COALESCE(media_time,'')=? AND COALESCE(end_time,'')=? AND "
+                 "COALESCE(detection_tags,'')=?",
                  {event.at("send_time"), id, event.at("files_time"), event.at("media_time"),
-                  event.at("end_time")});
+                  event.at("end_time"), event.at("detection_tags")});
     };
     if (video.empty() && (photo.empty() || !std::filesystem::is_regular_file(photo))) {
         acknowledge();

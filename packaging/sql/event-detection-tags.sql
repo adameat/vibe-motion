@@ -1,0 +1,1 @@
+ALTER TABLE events ADD COLUMN detection_tags VARCHAR(255) DEFAULT NULL;

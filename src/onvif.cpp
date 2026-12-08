@@ -548,6 +548,33 @@ bool topic_matches(const std::string& topic, const std::vector<std::string>& pat
     });
 }
 
+// Reolink identifies the detection in the topic. Tapo can multiplex several
+// detections under TPSmartEvent, with a boolean data item for each class.
+std::string detection_tag(const std::string& name) {
+    static const std::map<std::string, std::string> tags{{"motion", "movement"},
+                                                         {"motionalarm", "movement"},
+                                                         {"cellmotiondetector", "movement"},
+                                                         {"ismotion", "movement"},
+                                                         {"peopledetect", "person"},
+                                                         {"people", "person"},
+                                                         {"isperson", "person"},
+                                                         {"ispeople", "person"},
+                                                         {"persondetect", "person"},
+                                                         {"vehicledetect", "vehicle"},
+                                                         {"isvehicle", "vehicle"},
+                                                         {"dogcatdetect", "pet"},
+                                                         {"petdetect", "pet"},
+                                                         {"ispet", "pet"},
+                                                         {"facedetect", "face"},
+                                                         {"isface", "face"},
+                                                         {"packagedetect", "package"},
+                                                         {"ispackage", "package"},
+                                                         {"visitordetect", "visitor"},
+                                                         {"isvisitor", "visitor"}};
+    const auto found = tags.find(lower(name));
+    return found == tags.end() ? std::string{} : found->second;
+}
+
 std::vector<OnvifEvent> parse_events(const std::string& xml,
                                      const std::vector<std::string>& topics) {
     auto document = parse_xml(xml);
@@ -574,6 +601,22 @@ std::vector<OnvifEvent> parse_events(const std::string& xml,
             collect_simple_items(first_descendant(message->children, "Data"), event.data);
         }
 
+        const auto topic_tag =
+            detection_tag(event.topic.substr(event.topic.find_last_of("/:") + 1));
+        bool topic_state_reported = false;
+        bool has_detection_state = false;
+        std::set<std::string> asserted;
+        for (const auto& [name, value] : event.data) {
+            const auto tag = detection_tag(name);
+            bool active = false;
+            if (!tag.empty() && parse_boolean(value, active)) {
+                has_detection_state = true;
+                topic_state_reported |= tag == topic_tag;
+                if (active)
+                    asserted.insert(tag);
+            }
+        }
+
         if (lower(event.property_operation) == "deleted") {
             event.active = false;
             event.has_state = true;
@@ -584,9 +627,16 @@ std::vector<OnvifEvent> parse_events(const std::string& xml,
                 const auto found = event.data.find(name);
                 if (found != event.data.end() && parse_boolean(found->second, event.active)) {
                     event.has_state = true;
+                    // Some smart notifications report motion and object flags independently.
+                    if ((name == "IsMotion" || name == "Motion") && !asserted.empty())
+                        event.active = true;
                     break;
                 }
             }
+        }
+        if (!event.has_state && has_detection_state) {
+            event.has_state = true;
+            event.active = !asserted.empty();
         }
         if (!event.has_state) {
             for (const auto& [name, value] : event.data) {
@@ -596,6 +646,11 @@ std::vector<OnvifEvent> parse_events(const std::string& xml,
                     break;
                 }
             }
+        }
+        if (event.motion_topic && event.active) {
+            event.detection_tags = std::move(asserted);
+            if (!topic_tag.empty() && !topic_state_reported)
+                event.detection_tags.insert(topic_tag);
         }
         std::ostringstream key;
         key << event.topic;
