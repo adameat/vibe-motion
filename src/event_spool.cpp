@@ -26,7 +26,8 @@ std::string new_event_key() {
 
 void queue_event_action(const std::filesystem::path& spool, const std::string& kind,
                         const std::string& key, const ExpansionContext& context,
-                        std::chrono::system_clock::time_point when) {
+                        std::chrono::system_clock::time_point when,
+                        const std::set<std::string>& detection_tags) {
     static std::atomic<unsigned long long> sequence{};
     static const auto instance = new_event_key();
     static const auto started = std::chrono::system_clock::now().time_since_epoch().count();
@@ -44,8 +45,10 @@ void queue_event_action(const std::filesystem::path& spool, const std::string& k
         << ' ' << context.changed_pixels << ' ' << context.noise_level << ' '
         << std::quoted(context.filename.empty()
                            ? std::string{}
-                           : std::filesystem::absolute(context.filename).string())
-        << '\n';
+                           : std::filesystem::absolute(context.filename).string());
+    for (const auto& tag : detection_tags)
+        out << ' ' << tag;
+    out << '\n';
     out.close();
     std::filesystem::rename(tmp, dest);
 }

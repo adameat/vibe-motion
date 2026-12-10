@@ -54,6 +54,23 @@ For cameras 4 and 10, add `-x264-params keyint=500` to the full value in each ca
 
 The event queue survives a worker restart. If a Telegram upload succeeds and the connection drops before its response arrives, retrying can post a duplicate message.
 
+## Detection hashtags
+
+New events store their observed detection types in `events.detection_tags` as
+space-separated names. Local pixel motion and base ONVIF motion yield `movement`.
+For accepted camera topics, the recorder also reads specific detections from the
+topic (for example Reolink `DogCatDetect`) or an asserted boolean data item
+(for example Tapo `IsPet=true`). Clear notifications add no tags. An unrecognized
+camera notification does not infer a class. The existing topic filter still applies.
+
+LIVE and final captions put all specific types on the camera line, for example
+`#cam10 #person #pet`. Movement alone leaves just the camera tag, for example `#cam10`.
+When a new type arrives during recording, the worker updates the same event.
+
+Before installing the updated worker, apply `packaging/sql/event-detection-tags.sql`
+once to the configured event database. Existing events and old queued records
+have no detection metadata and retain their camera-only captions.
+
 ## Migration
 
 1. Install the standard build and its runtime libraries. Event processing uses the FFmpeg executable, the MySQL client’s authentication support, and system timezone data.

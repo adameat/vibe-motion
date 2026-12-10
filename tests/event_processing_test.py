@@ -6,6 +6,7 @@ import getpass
 import http.server
 import json
 from pathlib import Path
+import queue
 import shutil
 import signal
 import socket as network_socket
@@ -42,6 +43,7 @@ def stop(process):
 def run(root, stack):
     responses = []
     attempts = []
+    notifications = queue.Queue()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -67,6 +69,25 @@ def run(root, stack):
                 process.stdout.close()
 
         def do_POST(self):
+            if self.path == "/live.ts":
+                request = self.rfile.read(int(self.headers["Content-Length"]))
+                if b"GetCapabilities" in request:
+                    payload = f"<Events><XAddr>{url}/live.ts</XAddr></Events>"
+                elif b"CreatePullPointSubscription" in request:
+                    payload = f"<SubscriptionReference><Address>{url}/live.ts</Address></SubscriptionReference>"
+                elif b"PullMessages" in request:
+                    try:
+                        payload = notifications.get(timeout=0.2)
+                    except queue.Empty:
+                        payload = ""
+                else:
+                    payload = ""
+                body = f"<Envelope><Body>{payload}</Body></Envelope>".encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             prefix, method = self.path.rsplit("/", 1)
             assert prefix == "/bot123:test"
             data = self.rfile.read(int(self.headers["Content-Length"]))
@@ -107,6 +128,7 @@ def run(root, stack):
     until(lambda: socket.exists() and subprocess.run([*mysql, "-e", "select 1"],
           capture_output=True).returncode == 0)
     subprocess.run(mysql, input="CREATE DATABASE motion; USE motion;\n" + SCHEMA.read_text() +
+                   (SCHEMA.parents[2] / "packaging/sql/event-detection-tags.sql").read_text() +
                    "INSERT INTO cams(id,tz) VALUES(1,'Asia/Bangkok');", text=True, check=True)
     def sql(query):
         return subprocess.check_output([*mysql, "motion", "-e", query], text=True).strip()
@@ -130,7 +152,7 @@ telegram_chat_id -123
 telegram_api_url {url}
 camera camera.conf
 """)
-    (root / "camera.conf").write_text(f"camera_id 1\ncamera_name cam01\ncamera_url {url}/live.ts\nmedia_transport direct\n")
+    (root / "camera.conf").write_text(f"camera_id 1\ncamera_name cam01\ncamera_url {url}/live.ts\nmedia_transport direct\nevents on\nevents_topics Motion,PeopleDetect,TPSmartEvent,VehicleDetect\n")
     args = [str(BINARY), "-n", "-c", str(root / "motion.conf")]
     subprocess.run([*args, "--check-config", "--strict-config"], check=True)
     def start(*extra):
@@ -147,6 +169,20 @@ camera camera.conf
     conf.write_text(enabled)
     capture.send_signal(signal.SIGHUP)
     until(lambda: any(method == "editMessageMedia" for method, _ in responses))
+    assert sql("SELECT detection_tags FROM events") == "movement"
+    assert b"#cam1" in dict(responses)["sendPhoto"]["caption"].splitlines()
+    def notification(topic, **items):
+        data = "".join(f'<SimpleItem Name="{key}" Value="{value}"/>' for key, value in items.items())
+        return (f"<NotificationMessage><Topic>tns1:RuleEngine/{topic}</Topic><Message>"
+                f'<Message PropertyOperation="Changed"><Data>{data}</Data></Message>'
+                "</Message></NotificationMessage>")
+    notifications.put(notification("MyRuleDetector/PeopleDetect", State="true") +
+                      notification("TPSmartEventDetector/TPSmartEvent", IsPet="true", IsMotion="false") +
+                      notification("MyRuleDetector/VehicleDetect", State="false") +
+                      notification("TPSmartEventDetector/TPSmartEvent", IsPet="false"))
+    until(lambda: any(method == "editMessageMedia" and "#cam1 #person #pet" in
+                      json.loads(parts["media"])["caption"].splitlines() for method, parts in responses))
+    assert sql("SELECT detection_tags FROM events") == "movement person pet"
     before = sql("SELECT COUNT(*) FROM responses")
     conf.write_text(enabled.replace("event_processing on", "event_processing off"))
     capture.send_signal(signal.SIGHUP)
@@ -175,6 +211,7 @@ camera camera.conf
     assert b"LIVE" in by_method["sendPhoto"]["caption"]
     assert json.loads(by_method["editMessageMedia"]["media"])["media"] == "attach://photo"
     assert b"https://example.invalid/e/1" in by_method["sendVideo"]["caption"]
+    assert b"#cam1 #person #pet" in by_method["sendVideo"]["caption"].splitlines()
     assert b"ftyp" in by_method["sendVideo"]["video"][:16]
     assert by_method["deleteMessage"]["message_id"] == b"100"
     video = sql("SELECT path FROM files WHERE type='media.video'")
@@ -244,6 +281,15 @@ camera camera.conf
     assert sql("SELECT last_external FROM cams WHERE id=13") == str(midnight)
     assert encoded.stat().st_size and not retired.exists() and not external.exists()
     assert len(attempts) == sent
+
+    # Pre-upgrade queue records have no trailing detection tags.
+    spool = root / ".vibe-events" / "1"
+    for n, kind in enumerate(("event-start", "event-end")):
+        pending = spool / "legacy.tmp"
+        pending.write_text(f'{kind} "legacy-key" {int(time.time())} 0 0 ""\n')
+        pending.rename(spool / f"legacy-{n}.event")
+    until(lambda: sql("SELECT COUNT(*) FROM events WHERE cam_event_id='legacy-key' "
+                      "AND end_time IS NOT NULL AND detection_tags IS NULL") == "1")
 
 
 if __name__ == "__main__":
