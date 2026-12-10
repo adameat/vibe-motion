@@ -133,6 +133,20 @@ will also expire, so enable this only for cameras whose repeat notifications are
 See `examples/camera-tapo.conf` for the cam15 Motion/People/Pet profile. Other cameras
 keep their existing behavior unless explicitly opted in.
 
+On pearl, set `onvif_state_ttl 30` in `/etc/vibe-motion/camera15.conf`. This Tapo
+can report `IsPet=false` while leaving its separate `IsMotion=true` state open.
+With pearl's `event_gap 30`, a missing motion clear then leaves about a minute
+of recording after the last motion assertion. When restoring the camera config,
+check that cam15 shows `onvif_state_ttl 30` in the effective configuration:
+
+```sh
+sudo -u motion /usr/local/bin/vibe-motion -c /etc/vibe-motion/motion.conf --dump-effective-config |
+  awk '$1 == "camera_id" { cam = $2 } cam == 15 && $1 == "onvif_state_ttl" { print }'
+```
+
+Apply the validated change with `sudo systemctl reload vibe-motion` between
+recordings when possible. Reloading reconnects all camera workers on pearl.
+
 Set `events_log on` while commissioning a camera to write every received notification
 as a single structured JSON object at info level. The record includes the raw topic, whether
 it matched a configured motion topic, whether a boolean state was found, UTC time, operation,
