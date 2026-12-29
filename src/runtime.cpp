@@ -542,8 +542,8 @@ class CameraWorker {
                                      ": auto media skipping Baichuan after stream open failure");
         } else {
 #if VIBE_ENABLE_BAICHUAN
-            const BaichuanProbeResult probe =
-                BaichuanClient::probe(baichuan_config(std::chrono::seconds(5)));
+            const auto timeout = std::chrono::seconds(config_.media_probe_timeout);
+            const BaichuanProbeResult probe = BaichuanClient::probe(baichuan_config(timeout));
             if (probe.status == BaichuanProbeStatus::available) {
                 Logger::instance().write(LogLevel::info, "camera ", config_.camera_id,
                                          ": auto media selected native Baichuan");

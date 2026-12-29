@@ -172,6 +172,8 @@ ApplyResult apply_camera(CameraConfig& c, const std::string& original_key, const
         c.camera_tls_verify = boolean(value, location, key);
     else if (key == "media_transport")
         c.media_transport = lower(trim(value));
+    else if (key == "media_probe_timeout")
+        c.media_probe_timeout = integer(value, location, key);
     else if (key == "media_port")
         c.media_port = integer(value, location, key);
     else if (key == "media_channel")
@@ -567,6 +569,7 @@ void dump_camera(std::ostringstream& out, const CameraConfig& c, bool redact) {
         << "camera_auth " << c.camera_auth << '\n'
         << "camera_tls_verify " << bool_text(c.camera_tls_verify) << '\n'
         << "media_transport " << c.media_transport << '\n'
+        << "media_probe_timeout " << c.media_probe_timeout << '\n'
         << "media_port " << c.media_port << '\n'
         << "media_channel " << c.media_channel << '\n'
         << "media_stream " << c.media_stream << '\n'
@@ -783,6 +786,8 @@ void Config::validate() const {
                     c, "media_transport must be auto, direct, onvif, or baichuan");
         check_range(c.media_transport != "onvif" || management_url, c,
                     "onvif media transport requires an HTTP(S) camera_url");
+        check_range(c.media_probe_timeout >= 1 && c.media_probe_timeout <= 60, c,
+                    "media_probe_timeout must be between 1 and 60 seconds");
         check_range(c.media_port > 0 && c.media_port <= 65535, c,
                     "media_port must be between 1 and 65535");
         check_range(c.media_channel >= 0 && c.media_channel <= 255, c,

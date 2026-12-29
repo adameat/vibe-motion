@@ -83,6 +83,15 @@ falls back to ONVIF media discovery and a direct media URL is opened directly.
 An authentication failure is not silently downgraded. `direct`, `onvif`, and
 `baichuan` can be selected explicitly for diagnostics.
 
+Set `media_probe_timeout` in the main configuration or override it per camera
+to limit the Baichuan connection and login probe in `media_transport auto`.
+The value is in seconds (1–60, default 15). Use `media_probe_timeout 5` to
+keep the previous five-second limit. Explicit transports skip this probe.
+
+Opening a Baichuan video stream has a separate timeout of twice the media
+I/O timeout. For example, `media_options interrupt=20` allows 40 seconds
+to open the stream and 20 seconds per subsequent I/O operation.
+
 For ONVIF media, vibe-motion discovers the Media service, gets the available
 profiles, and uses `GetStreamUri`. `media_profile` optionally selects an exact
 profile `Name` (a token is also accepted); without it the profile with the
@@ -211,6 +220,7 @@ camera_name cam12
 camera_url http://192.0.2.12/onvif/device_service
 camera_userpass admin:password
 media_transport auto
+media_probe_timeout 15
 media_port 9000
 media_channel 0
 media_stream main
