@@ -44,6 +44,7 @@ def run(root, stack):
     responses = []
     attempts = []
     notifications = queue.Queue()
+    retry_edit = threading.Event()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -98,7 +99,8 @@ def run(root, stack):
             assert parts["chat_id"] == b"-123"
             attempts.append(method)
             code = 200
-            if len(attempts) == 1:
+            if len(attempts) == 1 or (method == "editMessageMedia" and retry_edit.is_set()):
+                retry_edit.clear()
                 code = 429
                 result = {"ok": False, "parameters": {"retry_after": 1}}
             else:
@@ -220,6 +222,60 @@ camera camera.conf
     assert (stream["codec_name"], stream["width"]) == ("h264", 480)
 
     stop(worker)
+
+    # Keep LIVE elapsed time at zero so requeuing doesn't change the caption.
+    # Exercise the delivery worker without a recorder replacing the test snapshot.
+    photo = root / "rotating.jpg"
+    shutil.copyfile(root / "snapshot" / "cam01" / "lastsnaps.jpg", photo)
+    sql(f"""
+        INSERT INTO events(id,cam_id,start_time) VALUES(2,1,now()+INTERVAL 1 HOUR);
+        UPDATE cams SET last_event_id=2,snapshot_small='{photo}' WHERE id=1;
+    """)
+    conf.write_text("telegram_updates_per_minute 0\n" + enabled)
+    count = len(attempts)
+
+    def delivered():
+        return sql("SELECT chat_time IS NOT NULL FROM events WHERE id=2") == "1"
+
+    def refresh():
+        sql("UPDATE events SET chat_time=NULL WHERE id=2")
+        until(delivered)
+
+    worker = start("--event-worker")
+    until(delivered)
+    assert attempts[count:] == ["sendPhoto"]
+    count += 1
+    refresh()
+    assert len(attempts) == count, "duplicate edit after sendPhoto"
+
+    # A different caption with identical bytes must go through. A rejected
+    # upload must still be retried even if it carries the same content.
+    retry_edit.set()
+    sql("UPDATE events SET detection_tags='person',chat_time=NULL WHERE id=2")
+    until(delivered)
+    assert attempts[count:] == ["editMessageMedia", "editMessageMedia"]
+    assert "#person" in json.loads(responses[-1][1]["media"])["caption"]
+    count += 2
+    stop(worker)
+    worker = start("--event-worker")
+    refresh()
+    assert len(attempts) == count, "duplicate edit after restart"
+
+    # The same rotating path and caption may refer to new image bytes.
+    original_photo = photo.read_bytes()
+    photo.write_bytes(original_photo + b"changed")
+    refresh()
+    assert attempts[count:] == ["editMessageMedia"]
+    assert responses[-1][1]["photo"] == photo.read_bytes()
+    count += 1
+    refresh()
+    assert len(attempts) == count, "duplicate edit after editMessageMedia"
+    photo.write_bytes(original_photo)
+    refresh()
+    assert attempts[count:] == ["editMessageMedia"], "returning to an older image is a change"
+    stop(worker)
+    conf.write_text(enabled)
+    sql("DELETE FROM events WHERE id=2; UPDATE cams SET last_event_id=1 WHERE id=1")
 
     # Resume a conversion queued by the old worker, process external
     # pictures across midnight, and expire a worker-only camera with delivery disabled.
