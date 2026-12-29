@@ -25,6 +25,7 @@ struct CameraConfig {
     std::string camera_auth = "auto";
     bool camera_tls_verify = true;
     std::string media_transport = "auto";
+    int media_probe_timeout = 15;
     int media_port = 9000;
     int media_channel = 0;
     std::string media_stream = "main";
