@@ -8,6 +8,10 @@
 #include <json-c/json.h>
 #include <sstream>
 
+extern "C" {
+#include <libavutil/hash.h>
+}
+
 namespace vibe_motion::processing {
 namespace {
 using Params = std::map<std::string, std::string>;
@@ -20,6 +24,35 @@ std::string json(const Params& params) {
     for (const auto& [key, value] : params)
         json_object_object_add(object.get(), key.c_str(), json_object_new_string(value.c_str()));
     return json_object_to_json_string_ext(object.get(), JSON_C_TO_STRING_PLAIN);
+}
+
+// A rotating snapshot can be replaced while curl is preparing the request.
+// Hash and upload the same bytes, and keep streaming large videos from disk.
+std::string read_photo(const Path& path) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const std::streamsize size = input.tellg();
+    if (size <= 0)
+        throw std::runtime_error("cannot read Telegram photo");
+    std::string bytes(static_cast<std::size_t>(size), '\0');
+    if (!input.seekg(0).read(bytes.data(), size))
+        throw std::runtime_error("cannot read Telegram photo");
+    return bytes;
+}
+
+std::string photo_digest(const std::string& chat, const std::string& text,
+                         const std::string& bytes) {
+    AVHashContext* hash = nullptr;
+    if (av_hash_alloc(&hash, "sha256") < 0)
+        throw std::runtime_error("cannot initialize Telegram photo digest");
+    const auto release = [](AVHashContext* ctx) { av_hash_freep(&ctx); };
+    std::unique_ptr<AVHashContext, decltype(release)> guard(hash, release);
+    const auto header = json({{"chat_id", chat}, {"caption", text}, {"parse_mode", "Markdown"}});
+    av_hash_init(hash);
+    av_hash_update(hash, reinterpret_cast<const uint8_t*>(header.data()), header.size());
+    av_hash_update(hash, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+    uint8_t hex[65]{};
+    av_hash_final_hex(hash, hex, sizeof(hex));
+    return reinterpret_cast<const char*>(hex);
 }
 
 size_t receive(char* data, size_t size, size_t count, void* user) {
@@ -44,7 +77,7 @@ struct Reply {
 
 Reply request(Database& db, const CameraConfig& camera, const Row& settings, const std::string& id,
               const std::string& method, Params params, const Path& file = {},
-              const char* attachment = nullptr) {
+              const char* attachment = nullptr, std::string_view photo_bytes = {}) {
     std::string token = settings.at("bot_id");
     if (!camera.telegram_token_file.empty()) {
         std::ifstream in(camera.telegram_token_file);
@@ -78,7 +111,14 @@ Reply request(Database& db, const CameraConfig& camera, const Row& settings, con
     }
     if (attachment) {
         auto* part = curl_mime_addpart(mime.get());
-        if (!part || curl_mime_name(part, attachment) || curl_mime_filedata(part, file.c_str()))
+        if (!part || curl_mime_name(part, attachment))
+            throw std::runtime_error("cannot attach event media");
+        if (!photo_bytes.empty()) {
+            if (curl_mime_data(part, photo_bytes.data(), photo_bytes.size()) ||
+                curl_mime_filename(part, file.filename().c_str()) ||
+                curl_mime_type(part, "image/jpeg"))
+                throw std::runtime_error("cannot attach event photo");
+        } else if (curl_mime_filedata(part, file.c_str()))
             throw std::runtime_error("cannot attach event media");
     }
     std::string body;
@@ -243,9 +283,9 @@ bool deliver(Database& db, const CameraConfig& camera, const Path& root, int lim
         return false;
     }
     bool replace = old.empty() || !video.empty();
+    const auto& chat =
+        camera.telegram_chat_id.empty() ? settings.at("chat_id") : camera.telegram_chat_id;
     if (live && !replace) {
-        const auto chat =
-            camera.telegram_chat_id.empty() ? settings.at("chat_id") : camera.telegram_chat_id;
         replace = !db.one("SELECT 1 FROM responses WHERE command='sendVideo' AND status_code='200' "
                           "AND JSON_UNQUOTE(JSON_EXTRACT(parameters,'$.chat_id'))=? AND id>(SELECT "
                           "COALESCE(MAX(id),0) FROM responses WHERE event_id=? AND "
@@ -255,6 +295,19 @@ bool deliver(Database& db, const CameraConfig& camera, const Path& root, int lim
     }
     const auto type = video.empty() ? "photo" : "video";
     auto text = caption(event, camera, settings, video);
+    std::string photo_bytes, digest;
+    if (video.empty()) {
+        photo_bytes = read_photo(photo);
+        digest = photo_digest(chat, text, photo_bytes);
+        // Match the last successful photo for this message under the event lock.
+        // A new sendPhoto (including intentional reordering) must still run.
+        if (!replace && !db.one("SELECT 1 FROM traces WHERE event_id=? AND message=? LIMIT 1",
+                                {id, "telegram-photo " + old + " " + digest})
+                             .empty()) {
+            acknowledge();
+            return true;
+        }
+    }
     Params params;
     if (replace)
         params = {{"caption", text}, {"parse_mode", "Markdown"}};
@@ -266,11 +319,15 @@ bool deliver(Database& db, const CameraConfig& camera, const Path& root, int lim
                                   {"parse_mode", "Markdown"}})}};
     auto reply = request(db, camera, settings, id,
                          replace ? (video.empty() ? "sendPhoto" : "sendVideo") : "editMessageMedia",
-                         params, video.empty() ? photo : video, type);
+                         params, video.empty() ? photo : video, type, photo_bytes);
     check_reply(reply);
     if (reply.ok && !reply.message.empty()) {
         db.query("START TRANSACTION");
         db.query("UPDATE events SET message_id=? WHERE id=?", {reply.message, id});
+        db.query("DELETE FROM traces WHERE event_id=? AND message LIKE 'telegram-photo %'", {id});
+        if (!digest.empty())
+            db.query("INSERT INTO traces(event_id,time,message) VALUES(?,now(),?)",
+                     {id, "telegram-photo " + reply.message + " " + digest});
         if (replace && !old.empty() && old != reply.message)
             db.query("INSERT INTO traces(event_id,time,message) VALUES(?,now(),?)",
                      {id, "telegram-delete " + old});
